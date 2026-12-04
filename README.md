@@ -8,5 +8,6 @@ https://github.com/user-attachments/assets/92dd81b3-7b8f-4898-a74c-fa07698e0be9
 |---|---|
 | [ScrvUSDController.vy](ScrvUSDController.vy) | The contract |
 | [ScrvUSDController_coloured.html](ScrvUSDController_coloured.html) | The contract, each line coloured by the Yield Basis contract it is copied from |
+| [tests](tests) | The tests. Run `pip install -r tests/requirements.txt`, then `pytest tests` |
 
 Draft: not audited, not deployed.

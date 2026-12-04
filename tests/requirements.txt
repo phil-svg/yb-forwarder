@@ -1,0 +1,5 @@
+vyper==0.4.3
+titanoboa==0.2.8
+snekmate==0.1.2
+pytest==9.2.0
+hypothesis==6.170.28
