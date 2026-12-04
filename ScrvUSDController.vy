@@ -107,6 +107,16 @@ event SetStakedEma:
 event SetMaxPayTime:
     max_pay_time: uint256
 
+event SetSampleLimit:
+    sample_limit: uint256
+
+event SetScrvusd:
+    vault: indexed(address)
+    rewards_handler: indexed(address)
+
+event SetManager:
+    manager: indexed(address)
+
 event SetSources:
     net_pressure: indexed(address)
     market_rate_getter: indexed(address)
@@ -162,14 +172,19 @@ MAX_FILTER_TIME: constant(uint256) = 10**9   # ~31.7 yr ceiling on the derivativ
 
 CRVUSD: public(immutable(IERC20))
 FACTORY: public(immutable(Factory))   # owns the crvUSD aggregator config (Factory.agg)
-VAULT: public(immutable(Vault))       # scrvUSD: its deposits are the sink
-REWARDS_HANDLER: public(immutable(address))   # scrvUSD RewardsHandler: where the stream is paid
 
 # Wiring (DAO-settable)
 net_pressure: public(NetPressureOracle)
 market_rate_getter: public(MarketRateGetter)
 fee_distributor: public(FeeDistributor)
 pressure_lts: public(DynArray[address, MAX_POOLS])
+vault: public(Vault)                  # scrvUSD: its deposits are the sink
+rewards_handler: public(address)      # scrvUSD RewardsHandler: where the stream is paid
+
+# Optional operator role: may set_gains(), set_execution_params(), set_max_pay_time() and
+# set_staked_ema(). The DAO (owner) can do all of that too; setting manager to
+# empty(address) makes those actions DAO-only.
+manager: public(address)
 
 split_fraction: public(uint256)       # 1e18, portion kept for the reserve
 kept: public(HashMap[address, uint256])   # LT shares already split, waiting to be converted
@@ -195,18 +210,21 @@ last_ts: public(uint256)
 active: public(bool)               # controller runs only while connected (see _connected)
 rate: public(uint256)              # crvUSD per second, set by the last step
 max_pay_time: public(uint256)      # longest time (s) one payment may cover, DAO-settable
+failed_steps: public(uint256)      # steps that failed inside fill_epochs() (see StepFailed)
 
-# Slow EMA of the crvUSD deposited in scrvUSD (VAULT.totalAssets()).
+# Slow EMA of the crvUSD deposited in scrvUSD (vault.totalAssets()).
 # Curve-cryptopool structure: each checkpoint folds the PREVIOUSLY recorded deposits into
 # the average and records the current ones for next time, so a value only counts once it
 # has survived into a later block. The vault does not checkpoint us on every deposit, so
 # the recorded value is the one seen at the last trigger. The gap is therefore read from
 # this average alone, with a long ema_time: deposits made or pulled just for one step do
-# not move it. Recorded values held over many steps still do (see set_staked_ema).
+# not move it. A recorded value may differ from the average by sample_limit at most, so
+# even one that stays recorded for long moves it slowly (repair: set_staked_ema).
 staked_ema: public(uint256)              # smoothed crvUSD in scrvUSD
 staked_ema_ts: public(uint256)           # last EMA checkpoint timestamp
 staked_last: public(uint256)             # deposits recorded last checkpoint (fed into next)
 ema_time: public(uint256)                # EMA smoothing time constant (s), DAO-settable
+sample_limit: public(uint256)            # 1e18: how far a recorded value may be from the EMA
 
 # cryptopool -> its asset already given an infinite approval. Each pool has exactly
 # one asset (coin1), so a single flag per pool lets us approve once and then skip the
@@ -241,8 +259,8 @@ def __init__(crvusd: IERC20, factory: Factory, net_pressure: NetPressureOracle,
     assert split_fraction <= PRECISION, "fraction > 1"
     CRVUSD = crvusd
     FACTORY = factory
-    VAULT = vault
-    REWARDS_HANDLER = rewards_handler
+    self.vault = vault
+    self.rewards_handler = rewards_handler
     self.net_pressure = net_pressure
     self.market_rate_getter = market_rate_getter
     self.fee_distributor = fee_distributor
@@ -262,6 +280,7 @@ def __init__(crvusd: IERC20, factory: Factory, net_pressure: NetPressureOracle,
     # at triggers, so the average has to be slow. DAO-tunable via set_ema_time.
     self.ema_time = 7 * 86400
     self.max_pay_time = 86400                              # 1 day
+    self.sample_limit = PRECISION // 10                    # 10 %
     self.staked_last = staticcall vault.totalAssets()
     self.staked_ema = self.staked_last
 
@@ -383,7 +402,9 @@ def _checkpoint_tvl():
     """
     @notice Advance the scrvUSD-deposit EMA, then record the current deposits for the next update.
     @dev The EMA is advanced using the OLD staked_last (Curve-cryptopool style), so the
-         deposits seen now only start counting from the next checkpoint onward.
+         deposits seen now only start counting from the next checkpoint onward. What is
+         recorded is kept within sample_limit of the EMA: a deposit made (or pulled) for
+         one trigger, however large, enters the average as that limit at most.
     """
     ema: uint256 = 0
     advanced: bool = False
@@ -391,7 +412,13 @@ def _checkpoint_tvl():
     if advanced:
         self.staked_ema = ema
         self.staked_ema_ts = block.timestamp
-    self.staked_last = staticcall VAULT.totalAssets()
+    else:
+        ema = self.staked_ema
+    live: uint256 = staticcall self.vault.totalAssets()
+    if ema > 0:
+        limit: uint256 = ema * self.sample_limit // PRECISION
+        live = max(min(live, ema + limit), ema - limit)
+    self.staked_last = live
 
 
 @external
@@ -470,9 +497,10 @@ def _pay():
     elapsed: uint256 = min(block.timestamp - self.last_ts, self.max_pay_time)
     amount: uint256 = min(self.rate * elapsed, staticcall CRVUSD.balanceOf(self))
     if amount > 0:
-        assert extcall CRVUSD.transfer(REWARDS_HANDLER, amount, default_return_value=True)
+        handler: address = self.rewards_handler
+        assert extcall CRVUSD.transfer(handler, amount, default_return_value=True)
         # Best-effort, so the scrvUSD side can't block the FeeDistributor.
-        processed: bool = raw_call(REWARDS_HANDLER, method_id("process_rewards()"),
+        processed: bool = raw_call(handler, method_id("process_rewards()"),
                                    max_outsize=0, revert_on_failure=False)
         log Paid(crvusd=amount)
 
@@ -557,7 +585,7 @@ def _trigger():
     # crvUSD/sec so scrvUSD holders earn ~bonus_apr on the crvUSD deposited there. Uses the
     # SMALLER of the average and the live value - the raw deposits here would let a flash
     # deposit pump the rate, draining the reserve; deposits pulled for the step lower it.
-    staked_value: uint256 = min(self._staked_ema()[0], staticcall VAULT.totalAssets())
+    staked_value: uint256 = min(self._staked_ema()[0], staticcall self.vault.totalAssets())
     rate: uint256 = bonus_apr * staked_value // PRECISION // SECONDS_PER_YEAR
 
     self._pay()                                  # the elapsed time is paid at the OLD rate
@@ -645,10 +673,33 @@ def fill_epochs():
     extcall fd.fill_epochs()
 
     if not raw_call(self, method_id("trigger_self()"), max_outsize=0, revert_on_failure=False):
+        self.failed_steps += 1
         log StepFailed()
 
 
-# --- DAO control -------------------------------------------------------------
+# --- DAO / manager control ---------------------------------------------------
+
+@internal
+@view
+def _check_owner_or_manager():
+    """Allow the DAO (owner) or the manager role. A zero manager is DAO-only, since
+    msg.sender can never be empty(address)."""
+    assert msg.sender == ownable.owner or msg.sender == self.manager, "Not manager"
+
+
+@external
+def set_manager(manager: address):
+    """
+    @notice Set (or clear) the manager role. DAO (owner) only.
+    @dev The manager may set_gains(), set_execution_params(), set_max_pay_time() and
+         set_staked_ema(). Set to empty(address) to disable the role, making those
+         actions DAO-only.
+    @param manager The new manager, or empty(address) to disable the role.
+    """
+    ownable._check_owner()
+    self.manager = manager
+    log SetManager(manager=manager)
+
 
 @external
 def recover(token: IERC20, amount: uint256, to: address):
@@ -707,14 +758,16 @@ def set_ema_time(ema_time: uint256):
 def set_staked_ema(staked_ema: uint256):
     """
     @notice Set the scrvUSD-deposit EMA to a given value, starting it afresh from there.
-    @dev DAO only. For the vote that wires the controller in, and to repair an average
-         that was pushed away from the real deposits.
+    @dev DAO (owner) or manager. For the vote that wires the controller in, and to repair
+         an average that was pushed away from the real deposits; the integral gathered
+         against the old average is dropped with it.
     @param staked_ema The crvUSD deposited in scrvUSD to start the average from.
     """
-    ownable._check_owner()
+    self._check_owner_or_manager()
     self.staked_ema = staked_ema
     self.staked_last = staked_ema
     self.staked_ema_ts = block.timestamp
+    self.integral = 0
     log SetStakedEma(staked_ema=staked_ema)
 
 
@@ -722,12 +775,41 @@ def set_staked_ema(staked_ema: uint256):
 def set_max_pay_time(max_pay_time: uint256):
     """
     @notice Set the longest time (seconds) one payment may cover.
-    @dev DAO only. 0 stops all payments.
+    @dev DAO (owner) or manager. 0 stops all payments.
     @param max_pay_time New limit in seconds.
     """
-    ownable._check_owner()
+    self._check_owner_or_manager()
     self.max_pay_time = max_pay_time
     log SetMaxPayTime(max_pay_time=max_pay_time)
+
+
+@external
+def set_sample_limit(sample_limit: uint256):
+    """
+    @notice Set how far (1e18 fraction) a recorded value may differ from the EMA.
+    @dev DAO only. Must be <= 1e18. Smaller == harder to push the average, but slower
+         to follow genuine changes of the deposits.
+    @param sample_limit New limit, 1e18 == 100%.
+    """
+    ownable._check_owner()
+    assert sample_limit <= PRECISION, "limit > 1"
+    self.sample_limit = sample_limit
+    log SetSampleLimit(sample_limit=sample_limit)
+
+
+@external
+def set_scrvusd(vault: Vault, rewards_handler: address):
+    """
+    @notice Set the scrvUSD vault whose deposits are the sink and the RewardsHandler the
+            stream is paid to.
+    @dev DAO only. Does not touch the EMA: call set_staked_ema() when the vault changes.
+    @param vault The scrvUSD vault.
+    @param rewards_handler The scrvUSD RewardsHandler.
+    """
+    ownable._check_owner()
+    self.vault = vault
+    self.rewards_handler = rewards_handler
+    log SetScrvusd(vault=vault.address, rewards_handler=rewards_handler)
 
 
 @external
@@ -754,7 +836,7 @@ def set_gains(feedforward_gain: int256, kp: int256, ki: int256, kd: int256,
               d_filter_time: uint256):
     """
     @notice Set the controller gains and clamps (all 1e18-scaled except d_filter_time).
-    @dev DAO only. Every param is magnitude-bounded (|signed| <= MAX_PARAM_SIGNED, unsigned
+    @dev DAO (owner) or manager. Every param is magnitude-bounded (|signed| <= MAX_PARAM_SIGNED, unsigned
          <= MAX_PARAM, d_filter_time in (0, MAX_FILTER_TIME]) so the controller math cannot
          overflow int256. Also requires max_integral >= 0, sink_cap >= 0, sink_per_offer > 0,
          d_filter_time > 0.
@@ -769,7 +851,7 @@ def set_gains(feedforward_gain: int256, kp: int256, ki: int256, kd: int256,
     @param d_filter_time Derivative low-pass filter time constant Tf (seconds); must be > 0
            (it is the derivative denominator floor, so a same-block dt==0 step stays finite).
     """
-    ownable._check_owner()
+    self._check_owner_or_manager()
     assert abs(feedforward_gain) <= MAX_PARAM_SIGNED and abs(kp) <= MAX_PARAM_SIGNED
     assert abs(ki) <= MAX_PARAM_SIGNED and abs(kd) <= MAX_PARAM_SIGNED
     assert max_integral >= 0 and max_integral <= MAX_PARAM_SIGNED
@@ -795,13 +877,13 @@ def set_gains(feedforward_gain: int256, kp: int256, ki: int256, kd: int256,
 def set_execution_params(swap_fee_multiplier: uint256, dust_floor: uint256):
     """
     @notice Set fee-conversion parameters.
-    @dev DAO only.
+    @dev DAO (owner) or manager.
     @param swap_fee_multiplier Slippage multiplier (1e18); min_dy = oracle*(1 -
            multiplier*pool_fee). Bounded by MAX_PARAM so swap_fee_multiplier*pool.fee()
            cannot overflow before the discount is capped at PRECISION.
     @param dust_floor LT balance below which fee conversion is skipped.
     """
-    ownable._check_owner()
+    self._check_owner_or_manager()
     assert swap_fee_multiplier <= MAX_PARAM
     self.swap_fee_multiplier = swap_fee_multiplier
     self.dust_floor = dust_floor
