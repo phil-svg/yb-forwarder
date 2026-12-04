@@ -725,6 +725,11 @@ def recover(token: IERC20, amount: uint256, to: address):
     """
     ownable._check_owner()
     assert extcall token.transfer(to, amount, default_return_value=True)
+    # Fee shares that were waiting here and are swept wait no longer. Left as it was, the
+    # record would make fill_epochs() take the next arrival for them and not share it.
+    kept: uint256 = self.kept[token.address]
+    if kept > 0:
+        self.kept[token.address] = min(kept, staticcall token.balanceOf(self))
     log Recover(token=token.address, amount=amount)
 
 
