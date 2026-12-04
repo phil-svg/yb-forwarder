@@ -11,7 +11,8 @@
         FeeDistributor, which is then poked - whether or not the controller's own step works.
 @dev Control loop, per step (dt in years), all 1e18 fixed point:
        pressure     = max(0, sum of net pressure) / sum of half-TVL   (oracle-priced)
-       sink         = crvUSD deposited in scrvUSD / sum of half-TVL   (slow average)
+       sink         = crvUSD deposited in scrvUSD / sum of half-TVL   (time-weighted, read off
+                                                                       the vault's share price)
        error        = pressure - sink                                 (coverage gap)
        integral    += error * dt           clamped to [0, max_integral]
        d_pressure   = max(0, d(pressure)/dt)                          (rising only)
@@ -71,6 +72,10 @@ interface MarketRateGetter:
 
 interface Vault:
     def totalAssets() -> uint256: view   # crvUSD deposited in scrvUSD
+    def pricePerShare() -> uint256: view
+    def profitUnlockingRate() -> uint256: view   # shares released to holders per second, x 1e12
+    def lastProfitUpdate() -> uint256: view      # when rewards were last added
+    def fullProfitUnlockDate() -> uint256: view  # when the running release ends
 
 # The real FeeDistributor (contracts/dao/FeeDistributor.vy) stores the sets as a
 # DynArray[..., MAX_TOKENS][N], so its only public accessor is the element getter
@@ -107,9 +112,6 @@ event SetStakedEma:
 
 event SetMaxPayTime:
     max_pay_time: uint256
-
-event SetSampleLimit:
-    sample_limit: uint256
 
 event SetScrvusd:
     vault: indexed(address)
@@ -175,6 +177,8 @@ MAX_PARAM_SIGNED: constant(int256) = 10**24
 MAX_FILTER_TIME: constant(uint256) = 10**9   # ~31.7 yr ceiling on the derivative filter Tf (s)
 # The step's gas budget inside fill_epochs() is capped far below a block, so no setting can
 # ask for more gas than a transaction can bring (which would block the fee route).
+UNLOCK_RATE_PRECISION: constant(uint256) = 10**12   # scale of the vault's profitUnlockingRate
+MIN_GROWTH: constant(uint256) = 10**6   # least share-price growth (in 1e-18 crvUSD per share) a reading is taken from
 MAX_STEP_GAS: constant(uint256) = 10_000_000
 STEP_GAS_RESERVE: constant(uint256) = 60_000   # left to fill_epochs() after the step, for its bookkeeping
 
@@ -221,19 +225,21 @@ max_pay_time: public(uint256)      # longest time (s) one payment may cover, DAO
 failed_steps: public(uint256)      # steps that failed inside fill_epochs() (see StepFailed)
 step_gas: public(uint256)          # gas given to the step inside fill_epochs()
 
-# Slow EMA of the crvUSD deposited in scrvUSD (vault.totalAssets()).
-# Curve-cryptopool structure: each checkpoint folds the PREVIOUSLY recorded deposits into
-# the average and records the current ones for next time, so a value only counts once it
-# has survived into a later block. The vault does not checkpoint us on every deposit, so
-# the recorded value is the one seen at the last trigger. The gap is therefore read from
-# this average alone, with a long ema_time: deposits made or pulled just for one step do
-# not move it. A recorded value may differ from the average by sample_limit at most, so
-# even one that stays recorded for long moves it slowly (repair: set_staked_ema).
+# Time-weighted EMA of the crvUSD deposited in scrvUSD, read off the vault's share price.
+# The vault releases its rewards to the holders by burning the shares it holds for them,
+# evenly over time, which makes the share price grow - the slower, the more is deposited.
+# Between two readings
+#     1 / price then - 1 / price now = shares burnt in between / average deposits,
+# so the average deposits of that stretch of time follow from the two prices and the
+# vault's own release rate. Deposits and withdrawals do not move the share price, so a
+# deposit made (or pulled) just for a reading changes nothing: only being in or out over
+# time does. Each stretch enters the EMA with the time it lasted.
 staked_ema: public(uint256)              # smoothed crvUSD in scrvUSD
-staked_ema_ts: public(uint256)           # last EMA checkpoint timestamp
-staked_last: public(uint256)             # deposits recorded last checkpoint (fed into next)
+staked_ema_ts: public(uint256)           # time of the last share-price reading
+pps_last: public(uint256)                # share price at that reading
+unlock_rate_last: public(uint256)        # the vault's release rate at that reading
+unlock_end_last: public(uint256)         # when that release was due to end
 ema_time: public(uint256)                # EMA smoothing time constant (s), DAO-settable
-sample_limit: public(uint256)            # 1e18: how far a recorded value may be from the EMA
 
 # cryptopool -> its asset already given an infinite approval. Each pool has exactly
 # one asset (coin1), so a single flag per pool lets us approve once and then skip the
@@ -284,15 +290,13 @@ def __init__(crvusd: IERC20, factory: Factory, net_pressure: NetPressureOracle,
     self.swap_fee_multiplier = 3 * 10**18 // 2             # 1.5
     self.dust_floor = 10**12
     self.last_ts = block.timestamp
-    self.staked_ema_ts = block.timestamp
-    # One week, the time scrvUSD itself takes to release a payment. The sink is only sampled
-    # at triggers, so the average has to be slow. DAO-tunable via set_ema_time.
+    # One week, the time scrvUSD itself takes to release a payment. DAO-tunable via set_ema_time.
     self.ema_time = 7 * 86400
     self.max_pay_time = 7 * 86400                          # 1 week
-    self.sample_limit = PRECISION // 50                    # 2 %
     self.step_gas = 3_000_000
-    self.staked_last = staticcall vault.totalAssets()
-    self.staked_ema = self.staked_last
+    # The average starts from the deposits of this moment (the DAO can post another start,
+    # see set_staked_ema); the share-price readings start with the first trigger.
+    self.staked_ema = staticcall vault.totalAssets()
 
 
 # --- fee conversion ----------------------------------------------------------
@@ -389,59 +393,69 @@ def _convert_fees(agg_price: uint256):
             max_outsize=0, revert_on_failure=False)  # coin1 (asset) -> coin0 (crvUSD)
 
 
-# --- scrvUSD-deposit EMA (manipulation-resistant sink measure) ---------------
+# --- scrvUSD-deposit EMA (time-weighted, read off the share price) -----------
 
 @internal
-@view
-def _staked_ema() -> (uint256, bool):
-    """
-    @notice The scrvUSD-deposit EMA projected to now.
-    @dev Blends the previously recorded deposits (self.staked_last) over the elapsed time
-         into the stored average. Within the same block dt == 0 (alpha == 1) so the stored
-         average is returned unchanged. Returns (ema, advanced) where advanced is True iff
-         time has passed since the last checkpoint (so the caller knows to persist it).
-    @return (scrvUSD-deposit EMA, advanced)
-    """
-    ts_last: uint256 = self.staked_ema_ts
-    if block.timestamp <= ts_last:
-        return (self.staked_ema, False)
-    dt: uint256 = block.timestamp - ts_last
-    alpha: uint256 = convert(math._wad_exp(-convert(dt * PRECISION // self.ema_time, int256)), uint256)
-    return ((self.staked_last * (PRECISION - alpha) + self.staked_ema * alpha) // PRECISION, True)
+@pure
+def _released(rate: uint256, start: uint256, stop: uint256, end: uint256) -> uint256:
+    """Shares (x 1e12) that a release running at `rate` until `end` lets go between
+    `start` and `stop` (stop >= start)."""
+    return rate * (min(stop, end) - min(start, end))
 
 
 @internal
 def _checkpoint_tvl():
     """
-    @notice Advance the scrvUSD-deposit EMA, then record the current deposits for the next update.
-    @dev The EMA is advanced using the OLD staked_last (Curve-cryptopool style), so the
-         deposits seen now only start counting from the next checkpoint onward. What is
-         recorded is kept within sample_limit of the EMA: a deposit made (or pulled) for
-         one trigger, however large, enters the average as that limit at most.
+    @notice Read the average scrvUSD deposits since the last reading off the share price,
+            fold them into the EMA, and note the present state for the next reading.
+    @dev average deposits = shares released since the last reading
+                                 / (1 / price then - 1 / price now)
+         (their time-weighted harmonic mean). If rewards were added in between, the release
+         rate changed at a moment this contract did not see: then the larger of the two ways
+         the release can have run is taken (the present rate all along, or the old rate up
+         to the last addition), which makes the deposits look larger, not smaller - the side
+         on which less is paid. Nothing is read, and the EMA left as it is,
+         - without enough price growth (nothing being released),
+         - while the vault shows no release at all (end == 0: it was reset, and what ran
+           before the reset cannot be told), and
+         - if the release known from the last reading ran out before the last addition:
+           another one may have run, and ended, unseen in between.
     """
-    ema: uint256 = 0
-    advanced: bool = False
-    ema, advanced = self._staked_ema()
-    if advanced:
-        self.staked_ema = ema
-        self.staked_ema_ts = block.timestamp
-    else:
-        ema = self.staked_ema
-    live: uint256 = staticcall self.vault.totalAssets()
-    if ema > 0:
-        limit: uint256 = ema * self.sample_limit // PRECISION
-        live = max(min(live, ema + limit), ema - limit)
-    self.staked_last = live
+    v: Vault = self.vault
+    pps: uint256 = staticcall v.pricePerShare()
+    rate: uint256 = staticcall v.profitUnlockingRate()
+    end: uint256 = staticcall v.fullProfitUnlockDate()
+    t0: uint256 = self.staked_ema_ts
+    pps0: uint256 = self.pps_last
+    if block.timestamp > t0 and pps0 > 0 and pps >= pps0 + MIN_GROWTH and end > 0:
+        released: uint256 = self._released(rate, t0, block.timestamp, end)
+        updated: uint256 = staticcall v.lastProfitUpdate()
+        if updated > t0:
+            end0: uint256 = self.unlock_end_last
+            if end0 > t0 and end0 < updated:
+                released = 0
+            else:
+                released = max(released, self._released(self.unlock_rate_last, t0, updated, end0)
+                                         + self._released(rate, updated, block.timestamp, end))
+        if released > 0:
+            staked: uint256 = released * pps0 // (pps - pps0) * pps // (UNLOCK_RATE_PRECISION * PRECISION)
+            dt: uint256 = block.timestamp - t0
+            alpha: uint256 = convert(math._wad_exp(-convert(dt * PRECISION // self.ema_time, int256)), uint256)
+            self.staked_ema = (staked * (PRECISION - alpha) + self.staked_ema * alpha) // PRECISION
+    self.staked_ema_ts = block.timestamp
+    self.pps_last = pps
+    self.unlock_rate_last = rate
+    self.unlock_end_last = end
 
 
 @external
 @view
 def tvl_ema() -> uint256:
     """
-    @notice Manipulation-resistant EMA of the crvUSD deposited in scrvUSD.
+    @notice Time-weighted EMA of the crvUSD deposited in scrvUSD, as of the last reading.
     @return Smoothed crvUSD in scrvUSD.
     """
-    return self._staked_ema()[0]
+    return self.staked_ema
 
 
 # --- controller --------------------------------------------------------------
@@ -472,9 +486,9 @@ def _signals(agg_price: uint256) -> Signals:
     assert half_tvl > 0, "No pools"
     if net > 0:
         s.pressure = convert(net, uint256) * PRECISION // half_tvl
-    # Sink = the crvUSD deposited in scrvUSD, as its slow average only - never the value of
-    # this instant, which a deposit made (or pulled) just for this step could set at will.
-    sink_abs: uint256 = self._staked_ema()[0]
+    # Sink = the crvUSD deposited in scrvUSD, as its time-weighted average - never the value
+    # of this instant, which a deposit made (or pulled) just for this step could set at will.
+    sink_abs: uint256 = self.staked_ema
     s.sink = sink_abs * PRECISION // half_tvl
     return s
 
@@ -518,6 +532,10 @@ def _pay(rate_now: uint256):
         # Best-effort, so the scrvUSD side can't block the FeeDistributor.
         processed: bool = raw_call(handler, method_id("process_rewards()"),
                                    max_outsize=0, revert_on_failure=False)
+        # The payment changes the vault's release: the next reading starts from the new one.
+        v: Vault = self.vault
+        self.unlock_rate_last = staticcall v.profitUnlockingRate()
+        self.unlock_end_last = staticcall v.fullProfitUnlockDate()
         log Paid(crvusd=amount)
 
 
@@ -601,7 +619,7 @@ def _trigger():
     # crvUSD/sec so scrvUSD holders earn ~bonus_apr on the crvUSD deposited there. Uses the
     # SMALLER of the average and the live value - the raw deposits here would let a flash
     # deposit pump the rate, draining the reserve; deposits pulled for the step lower it.
-    staked_value: uint256 = min(self._staked_ema()[0], staticcall self.vault.totalAssets())
+    staked_value: uint256 = min(self.staked_ema, staticcall self.vault.totalAssets())
     rate: uint256 = bonus_apr * staked_value // PRECISION // SECONDS_PER_YEAR
 
     self._pay(rate)                              # the elapsed time: at the smaller of the old rate and this one
@@ -783,8 +801,8 @@ def set_split_fraction(fraction: uint256):
 def set_ema_time(ema_time: uint256):
     """
     @notice Set the scrvUSD-deposit EMA smoothing time constant (seconds). DAO only.
-    @dev Settles the EMA at the old constant first. Larger == smoother / harder to move
-         across blocks but slower to track genuine sink changes.
+    @dev Settles the EMA at the old constant first. Larger == smoother, and a holder has to
+         stay away for longer to move it, but slower to track genuine sink changes.
     @param ema_time New smoothing time constant in seconds (> 0).
     """
     ownable._check_owner()
@@ -798,15 +816,14 @@ def set_ema_time(ema_time: uint256):
 def set_staked_ema(staked_ema: uint256):
     """
     @notice Set the scrvUSD-deposit EMA to a given value, starting it afresh from there.
-    @dev DAO (owner) or manager. For the vote that wires the controller in, and to repair
-         an average that was pushed away from the real deposits; the integral gathered
-         against the old average is dropped with it.
+    @dev DAO (owner) or manager. For the vote that wires the controller in, and to correct
+         the average by hand; the integral gathered against the old average is dropped
+         with it. The share-price readings restart from now.
     @param staked_ema The crvUSD deposited in scrvUSD to start the average from.
     """
     self._check_owner_or_manager()
+    self._checkpoint_tvl()
     self.staked_ema = staked_ema
-    self.staked_last = staked_ema
-    self.staked_ema_ts = block.timestamp
     self.integral = 0
     log SetStakedEma(staked_ema=staked_ema)
 
@@ -838,31 +855,20 @@ def set_step_gas(step_gas: uint256):
 
 
 @external
-def set_sample_limit(sample_limit: uint256):
-    """
-    @notice Set how far (1e18 fraction) a recorded value may differ from the EMA.
-    @dev DAO only. Must be <= 1e18. Smaller == harder to push the average, but slower
-         to follow genuine changes of the deposits.
-    @param sample_limit New limit, 1e18 == 100%.
-    """
-    ownable._check_owner()
-    assert sample_limit <= PRECISION, "limit > 1"
-    self.sample_limit = sample_limit
-    log SetSampleLimit(sample_limit=sample_limit)
-
-
-@external
 def set_scrvusd(vault: Vault, rewards_handler: address):
     """
     @notice Set the scrvUSD vault whose deposits are the sink and the RewardsHandler the
             stream is paid to.
-    @dev DAO only. Does not touch the EMA: call set_staked_ema() when the vault changes.
+    @dev DAO only. The share-price readings restart on the new vault; the EMA itself is
+         not touched: call set_staked_ema() when the vault changes.
     @param vault The scrvUSD vault.
     @param rewards_handler The scrvUSD RewardsHandler.
     """
     ownable._check_owner()
     self.vault = vault
     self.rewards_handler = rewards_handler
+    self.pps_last = 0                            # a reading across two vaults would mean nothing
+    self._checkpoint_tvl()
     log SetScrvusd(vault=vault.address, rewards_handler=rewards_handler)
 
 
