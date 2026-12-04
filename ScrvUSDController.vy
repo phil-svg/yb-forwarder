@@ -21,8 +21,9 @@
        bonus_apr    = (offer - 1) * market_rate                        (0 when no sink is wanted)
        rate         = bonus_apr * staked_value / seconds_per_year     (crvUSD/sec)
      Gains/params are DAO-settable storage (not constants). The reserve is just this
-     contract's crvUSD balance; every step pays rate * elapsed time out of it, capped to
-     what is there and to max_pay_time, so depletion or a missing trigger stops the stream.
+     contract's crvUSD balance; every step pays the elapsed time out of it, at the smaller
+     of the rate set at its start and the rate found at its end, capped to what is there
+     and to max_pay_time, so depletion or a missing trigger stops the stream.
 """
 from ethereum.ercs import IERC20
 from snekmate.auth import ownable
@@ -287,7 +288,7 @@ def __init__(crvusd: IERC20, factory: Factory, net_pressure: NetPressureOracle,
     # One week, the time scrvUSD itself takes to release a payment. The sink is only sampled
     # at triggers, so the average has to be slow. DAO-tunable via set_ema_time.
     self.ema_time = 7 * 86400
-    self.max_pay_time = 86400                              # 1 day
+    self.max_pay_time = 7 * 86400                          # 1 week
     self.sample_limit = PRECISION // 50                    # 2 %
     self.step_gas = 3_000_000
     self.staked_last = staticcall vault.totalAssets()
@@ -372,6 +373,9 @@ def _convert_fees(agg_price: uint256):
         self.kept[lt_addr] = 0   # every share held was withdrawn: none is waiting any more
         if asset_out == 0:
             continue
+        # Sell all that is held of the asset, so that what an earlier failed swap left here
+        # is retried, not left for the DAO to sweep.
+        asset_out = staticcall asset.balanceOf(self)
         # 2) Swap asset -> crvUSD, bounded by the EMA price minus the same discount. Best-effort:
         #    a pool that can't meet min_dy (EMA gap wider than the discount) is skipped instead of
         #    reverting the trigger, so one stuck pool can't block the rest. The withdrawn asset then
@@ -495,16 +499,19 @@ def _connected() -> bool:
 
 
 @internal
-def _pay():
+def _pay(rate_now: uint256):
     """
     @notice Pay what the stream accrued since the last step into scrvUSD.
-    @dev rate * elapsed seconds, capped to the reserve: if the reserve runs dry the
-         effective rate simply drops to zero with no reverts. The elapsed time counts up to
-         max_pay_time only, so a rate nobody refreshed stops paying. Must run before last_ts
-         and rate are updated.
+    @dev The elapsed time is paid at the smaller of the rate set when it began and the
+         rate found now (rate_now): a rate set in a spike of pressure that is gone by the
+         next step, or a trigger timed at a peak, pays nothing extra. Capped to the
+         reserve: if the reserve runs dry the effective rate simply drops to zero with no
+         reverts. The elapsed time counts up to max_pay_time only, so a rate nobody
+         refreshed stops paying. Must run before last_ts and rate are updated.
+    @param rate_now The rate this step is about to set.
     """
     elapsed: uint256 = min(block.timestamp - self.last_ts, self.max_pay_time)
-    amount: uint256 = min(self.rate * elapsed, staticcall CRVUSD.balanceOf(self))
+    amount: uint256 = min(min(self.rate, rate_now) * elapsed, staticcall CRVUSD.balanceOf(self))
     if amount > 0:
         handler: address = self.rewards_handler
         assert extcall CRVUSD.transfer(handler, amount, default_return_value=True)
@@ -526,7 +533,7 @@ def _trigger():
     if not self._connected():
         if self.active:                          # active -> inactive edge: stop the stream
             self.active = False
-            self._pay()
+            self._pay(self.rate)                 # unwired by the DAO: what accrued until now is paid
             self.rate = 0
         self.last_ts = block.timestamp           # keep the clock fresh; integrate nothing
         return
@@ -597,7 +604,7 @@ def _trigger():
     staked_value: uint256 = min(self._staked_ema()[0], staticcall self.vault.totalAssets())
     rate: uint256 = bonus_apr * staked_value // PRECISION // SECONDS_PER_YEAR
 
-    self._pay()                                  # the elapsed time is paid at the OLD rate
+    self._pay(rate)                              # the elapsed time: at the smaller of the old rate and this one
     self.rate = rate
     self.last_ts = block.timestamp
     log Trigger(pressure=s.pressure, sink=s.sink, bonus_apr=bonus_apr, rate=rate)
@@ -609,7 +616,10 @@ def trigger():
     """
     @notice Convert fees, pay scrvUSD what the stream accrued and update the rate.
             Permissionless. Reverts if the step cannot run (fill_epochs() does not).
+    @dev Fee shares that reached this contract outside the FeeSplitter are shared with the
+         FeeDistributor first, as in fill_epochs(), so nothing is converted unshared.
     """
+    self._forward()
     self._trigger()
 
 
@@ -653,19 +663,14 @@ def token_sets(set_id: uint256, i: uint256) -> address:
 
 # --- forwarding --------------------------------------------------------------
 
-@external
-@nonreentrant
-def fill_epochs():
+@internal
+def _forward() -> FeeDistributor:
     """
-    @notice Forward the FeeDistributor's share of the LT fees that arrived here and poke
-            it, keep the rest for the reserve, then run the controller.
-            Permissionless; the FeeSplitter calls it after forwarding the non-PID share.
+    @notice Forward the FeeDistributor's share of the LT fees that arrived here and keep
+            the rest for the reserve.
     @dev The share is taken once per arriving fee: what was kept before and is still
-         waiting to be converted (self.kept) is not split again. The controller's step
-         comes last and is best-effort, so it cannot block the FeeDistributor. It runs on
-         a fixed gas budget (step_gas) that must be there in full: with less, the whole
-         call reverts, so neither a caller nor a gas estimate (which looks for the least
-         gas that does not revert) can make the step fail by sending too little.
+         waiting to be converted (self.kept) is not split again.
+    @return The FeeDistributor the share went to.
     """
     fd: FeeDistributor = self.fee_distributor
     token_set: DynArray[address, MAX_TOKENS] = self._token_set()
@@ -681,7 +686,23 @@ def fill_epochs():
         if rest > 0:
             assert extcall lt.transfer(fd.address, rest, default_return_value=True)
         self.kept[lt_addr] = bal - rest
+    return fd
 
+
+@external
+@nonreentrant
+def fill_epochs():
+    """
+    @notice Forward the FeeDistributor's share of the LT fees that arrived here and poke
+            it, keep the rest for the reserve, then run the controller.
+            Permissionless; the FeeSplitter calls it after forwarding the non-PID share.
+    @dev The controller's step comes last and is best-effort, so it cannot block the
+         FeeDistributor. It runs on a fixed gas budget (step_gas) that must be there in
+         full: with less, the whole call reverts, so neither a caller nor a gas estimate
+         (which looks for the least gas that does not revert) can make the step fail by
+         sending too little.
+    """
+    fd: FeeDistributor = self._forward()
     extcall fd.fill_epochs()
 
     step_gas: uint256 = self.step_gas
