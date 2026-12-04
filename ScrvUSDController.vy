@@ -76,6 +76,7 @@ interface Vault:
     def profitUnlockingRate() -> uint256: view   # shares released to holders per second, x 1e12
     def lastProfitUpdate() -> uint256: view      # when rewards were last added
     def fullProfitUnlockDate() -> uint256: view  # when the running release ends
+    def profitMaxUnlockTime() -> uint256: view   # time over which a new reward is released
 
 # The real FeeDistributor (contracts/dao/FeeDistributor.vy) stores the sets as a
 # DynArray[..., MAX_TOKENS][N], so its only public accessor is the element getter
@@ -404,6 +405,46 @@ def _released(rate: uint256, start: uint256, stop: uint256, end: uint256) -> uin
 
 
 @internal
+@view
+def _released_across(v: Vault, rate: uint256, end: uint256, updated: uint256, all_along: uint256) -> uint256:
+    """
+    @notice Shares (x 1e12) released since the last reading if rewards were added in between,
+            the last time at `updated`; 0 if that cannot be told.
+    @dev The vault merges a new reward into the running release: the time left becomes the
+         average of the old time left and the full unlock time, weighted with the shares. So
+         (shares locked) x (unlock time - time left), the "age" of what is locked, does not
+         change when a reward is added and grows only as shares are released. Its value
+         right after the last addition therefore gives a CEILING on what was released before
+         it, whatever was added when in between:
+             locked x age right after the last addition
+               / time the release known from the last reading had left at that addition
+             - rate x age of that release at the last reading
+         With one addition this is the exact amount. With more it can be far too high, so
+         the smaller of it and the plain guess is taken, the guess being the larger of the
+         two ways the release can have run (the present rate all along, or the old rate up
+         to the last addition). Cannot be told: if the release known from the last reading
+         ran out before the last addition (another one may have run, and ended, unseen in
+         between), or if the vault's unlock time does not fit its releases (it was changed).
+    @param all_along Shares (x 1e12) released if the present release ran all along.
+    """
+    t0: uint256 = self.staked_ema_ts
+    rate0: uint256 = self.unlock_rate_last
+    end0: uint256 = self.unlock_end_last
+    unlock_time: uint256 = staticcall v.profitMaxUnlockTime()
+    left: uint256 = unlock_time                  # nothing was being released: like a fresh, empty release
+    if end0 > t0:
+        left = end0 - t0
+    period: uint256 = end - updated              # time the present release had left at the last addition
+    gap: uint256 = updated - t0
+    if left > unlock_time or period > unlock_time or gap >= left:
+        return 0
+    after: uint256 = self._released(rate, updated, block.timestamp, end)
+    ceiling: uint256 = rate * period * (unlock_time - period) // (left - gap)
+    ceiling -= min(ceiling, rate0 * (unlock_time - left))
+    return min(max(all_along, self._released(rate0, t0, updated, end0) + after), ceiling + after)
+
+
+@internal
 def _checkpoint_tvl():
     """
     @notice Read the average scrvUSD deposits since the last reading off the share price,
@@ -411,15 +452,12 @@ def _checkpoint_tvl():
     @dev average deposits = shares released since the last reading
                                  / (1 / price then - 1 / price now)
          (their time-weighted harmonic mean). If rewards were added in between, the release
-         rate changed at a moment this contract did not see: then the larger of the two ways
-         the release can have run is taken (the present rate all along, or the old rate up
-         to the last addition), which makes the deposits look larger, not smaller - the side
-         on which less is paid. Nothing is read, and the EMA left as it is,
+         changed at a moment this contract did not see: see _released_across(). Nothing is
+         read, and the EMA left as it is,
          - without enough price growth (nothing being released),
          - while the vault shows no release at all (end == 0: it was reset, and what ran
            before the reset cannot be told), and
-         - if the release known from the last reading ran out before the last addition:
-           another one may have run, and ended, unseen in between.
+         - where _released_across() cannot tell what was released.
     """
     v: Vault = self.vault
     pps: uint256 = staticcall v.pricePerShare()
@@ -431,12 +469,7 @@ def _checkpoint_tvl():
         released: uint256 = self._released(rate, t0, block.timestamp, end)
         updated: uint256 = staticcall v.lastProfitUpdate()
         if updated > t0:
-            end0: uint256 = self.unlock_end_last
-            if end0 > t0 and end0 < updated:
-                released = 0
-            else:
-                released = max(released, self._released(self.unlock_rate_last, t0, updated, end0)
-                                         + self._released(rate, updated, block.timestamp, end))
+            released = self._released_across(v, rate, end, updated, released)
         if released > 0:
             staked: uint256 = released * pps0 // (pps - pps0) * pps // (UNLOCK_RATE_PRECISION * PRECISION)
             dt: uint256 = block.timestamp - t0
