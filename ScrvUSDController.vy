@@ -8,10 +8,10 @@
         aggregate crvUSD net pressure of a DAO-selected set of YB pools. The output
         is a crvUSD/second rate paid out of the reserve into scrvUSD, whose deposits are
         the "sink" that relieves the pressure. The rest of the fees is forwarded to the
-        FeeDistributor, which is then poked.
+        FeeDistributor, which is then poked - whether or not the controller's own step works.
 @dev Control loop, per step (dt in years), all 1e18 fixed point:
        pressure     = max(0, sum of net pressure) / sum of half-TVL   (oracle-priced)
-       sink         = crvUSD deposited in scrvUSD / sum of half-TVL
+       sink         = crvUSD deposited in scrvUSD / sum of half-TVL   (slow average)
        error        = pressure - sink                                 (coverage gap)
        integral    += error * dt           clamped to [0, max_integral]
        d_pressure   = max(0, d(pressure)/dt)                          (rising only)
@@ -22,7 +22,7 @@
        rate         = bonus_apr * staked_value / seconds_per_year     (crvUSD/sec)
      Gains/params are DAO-settable storage (not constants). The reserve is just this
      contract's crvUSD balance; every step pays rate * elapsed time out of it, capped to
-     what is there, so depletion simply stops the stream.
+     what is there and to max_pay_time, so depletion or a missing trigger stops the stream.
 """
 from ethereum.ercs import IERC20
 from snekmate.auth import ownable
@@ -89,6 +89,9 @@ event Trigger:
 event Paid:
     crvusd: uint256
 
+event StepFailed:
+    pass
+
 event SetPressureLts:
     lts: DynArray[address, MAX_POOLS]
 
@@ -97,6 +100,12 @@ event SetSplitFraction:
 
 event SetEmaTime:
     ema_time: uint256
+
+event SetStakedEma:
+    staked_ema: uint256
+
+event SetMaxPayTime:
+    max_pay_time: uint256
 
 event SetSources:
     net_pressure: indexed(address)
@@ -163,6 +172,7 @@ fee_distributor: public(FeeDistributor)
 pressure_lts: public(DynArray[address, MAX_POOLS])
 
 split_fraction: public(uint256)       # 1e18, portion kept for the reserve
+kept: public(HashMap[address, uint256])   # LT shares already split, waiting to be converted
 
 # Controller params (1e18; signed where they can multiply a signed term)
 feedforward_gain: public(int256)   # alpha
@@ -184,13 +194,15 @@ d_pressure: public(int256)         # filtered derivative of pressure (per year, 
 last_ts: public(uint256)
 active: public(bool)               # controller runs only while connected (see _connected)
 rate: public(uint256)              # crvUSD per second, set by the last step
+max_pay_time: public(uint256)      # longest time (s) one payment may cover, DAO-settable
 
-# Manipulation-resistant EMA of the crvUSD deposited in scrvUSD (VAULT.totalAssets()).
+# Slow EMA of the crvUSD deposited in scrvUSD (VAULT.totalAssets()).
 # Curve-cryptopool structure: each checkpoint folds the PREVIOUSLY recorded deposits into
 # the average and records the current ones for next time, so a value only counts once it
 # has survived into a later block. The vault does not checkpoint us on every deposit, so
-# the recorded value is the one seen at the last trigger; the controller therefore reads
-# the EMA together with the live value, always on the side that pays less (see _signals).
+# the recorded value is the one seen at the last trigger. The gap is therefore read from
+# this average alone, with a long ema_time: deposits made or pulled just for one step do
+# not move it. Recorded values held over many steps still do (see set_staked_ema).
 staked_ema: public(uint256)              # smoothed crvUSD in scrvUSD
 staked_ema_ts: public(uint256)           # last EMA checkpoint timestamp
 staked_last: public(uint256)             # deposits recorded last checkpoint (fed into next)
@@ -246,9 +258,10 @@ def __init__(crvusd: IERC20, factory: Factory, net_pressure: NetPressureOracle,
     self.dust_floor = 10**12
     self.last_ts = block.timestamp
     self.staked_ema_ts = block.timestamp
-    # ~10 min half-life (866 == 600/ln2 for the 1/e constant), matching YBLendingOracleLL's
-    # EMA_TIME. DAO-tunable via set_ema_time.
-    self.ema_time = 866
+    # One week, the time scrvUSD itself takes to release a payment. The sink is only sampled
+    # at triggers, so the average has to be slow. DAO-tunable via set_ema_time.
+    self.ema_time = 7 * 86400
+    self.max_pay_time = 86400                              # 1 day
     self.staked_last = staticcall vault.totalAssets()
     self.staked_ema = self.staked_last
 
@@ -328,6 +341,7 @@ def _convert_fees(agg_price: uint256):
         fair_assets: uint256 = pt.half_tvl * shares // (staticcall lt.totalSupply()) * PRECISION // p_o // precision1
         min_assets: uint256 = fair_assets * (PRECISION - discount) // PRECISION
         asset_out: uint256 = extcall lt.withdraw(shares, min_assets, self)
+        self.kept[lt_addr] = 0   # every share held was withdrawn: none is waiting any more
         if asset_out == 0:
             continue
         # 2) Swap asset -> crvUSD, bounded by the EMA price minus the same discount. Best-effort:
@@ -418,10 +432,9 @@ def _signals(agg_price: uint256) -> Signals:
     assert half_tvl > 0, "No pools"
     if net > 0:
         s.pressure = convert(net, uint256) * PRECISION // half_tvl
-    # Sink = the crvUSD deposited in scrvUSD: the LARGER of its EMA and the live value. A
-    # larger sink means a smaller gap and a lower rate, so deposits pulled out around a
-    # trigger and put back right after cannot shrink the sink to pump the rate.
-    sink_abs: uint256 = max(self._staked_ema()[0], staticcall VAULT.totalAssets())
+    # Sink = the crvUSD deposited in scrvUSD, as its slow average only - never the value of
+    # this instant, which a deposit made (or pulled) just for this step could set at will.
+    sink_abs: uint256 = self._staked_ema()[0]
     s.sink = sink_abs * PRECISION // half_tvl
     return s
 
@@ -450,10 +463,12 @@ def _pay():
     """
     @notice Pay what the stream accrued since the last step into scrvUSD.
     @dev rate * elapsed seconds, capped to the reserve: if the reserve runs dry the
-         effective rate simply drops to zero with no reverts. Must run before last_ts
+         effective rate simply drops to zero with no reverts. The elapsed time counts up to
+         max_pay_time only, so a rate nobody refreshed stops paying. Must run before last_ts
          and rate are updated.
     """
-    amount: uint256 = min(self.rate * (block.timestamp - self.last_ts), staticcall CRVUSD.balanceOf(self))
+    elapsed: uint256 = min(block.timestamp - self.last_ts, self.max_pay_time)
+    amount: uint256 = min(self.rate * elapsed, staticcall CRVUSD.balanceOf(self))
     if amount > 0:
         assert extcall CRVUSD.transfer(REWARDS_HANDLER, amount, default_return_value=True)
         # Best-effort, so the scrvUSD side can't block the FeeDistributor.
@@ -540,8 +555,8 @@ def _trigger():
         bonus_apr = (offer_multiple - PRECISION) * market_rate // PRECISION
 
     # crvUSD/sec so scrvUSD holders earn ~bonus_apr on the crvUSD deposited there. Uses the
-    # SMALLER of the EMA and the live value - the raw deposits here would let a flash
-    # deposit pump the rate, draining the reserve.
+    # SMALLER of the average and the live value - the raw deposits here would let a flash
+    # deposit pump the rate, draining the reserve; deposits pulled for the step lower it.
     staked_value: uint256 = min(self._staked_ema()[0], staticcall VAULT.totalAssets())
     rate: uint256 = bonus_apr * staked_value // PRECISION // SECONDS_PER_YEAR
 
@@ -556,8 +571,20 @@ def _trigger():
 def trigger():
     """
     @notice Convert fees, pay scrvUSD what the stream accrued and update the rate.
-            Permissionless.
+            Permissionless. Reverts if the step cannot run (fill_epochs() does not).
     """
+    self._trigger()
+
+
+@external
+def trigger_self():
+    """
+    @notice The same step as trigger(), callable by this contract only.
+    @dev fill_epochs() runs the step through this call so that a failing step (an oracle
+         that reverts, a market that cannot be withdrawn from) is caught there and cannot
+         block the fee route. Not @nonreentrant: fill_epochs() holds the lock meanwhile.
+    """
+    assert msg.sender == self, "Not self"
     self._trigger()
 
 
@@ -593,9 +620,12 @@ def token_sets(set_id: uint256, i: uint256) -> address:
 @nonreentrant
 def fill_epochs():
     """
-    @notice Forward the FeeDistributor's share of the LT fees held here, keep the rest
-            for the reserve and run the controller, then poke the FeeDistributor.
+    @notice Forward the FeeDistributor's share of the LT fees that arrived here and poke
+            it, keep the rest for the reserve, then run the controller.
             Permissionless; the FeeSplitter calls it after forwarding the non-PID share.
+    @dev The share is taken once per arriving fee: what was kept before and is still
+         waiting to be converted (self.kept) is not split again. The controller's step
+         comes last and is best-effort, so it cannot block the FeeDistributor.
     """
     fd: FeeDistributor = self.fee_distributor
     token_set: DynArray[address, MAX_TOKENS] = self._token_set()
@@ -604,14 +634,18 @@ def fill_epochs():
     for lt_addr: address in token_set:
         lt: IERC20 = IERC20(lt_addr)
         bal: uint256 = staticcall lt.balanceOf(self)
-        if bal == 0:
+        arrived: uint256 = bal - min(self.kept[lt_addr], bal)
+        if arrived == 0:
             continue
-        rest: uint256 = bal - bal * fraction // PRECISION
+        rest: uint256 = arrived - arrived * fraction // PRECISION
         if rest > 0:
             assert extcall lt.transfer(fd.address, rest, default_return_value=True)
+        self.kept[lt_addr] = bal - rest
 
-    self._trigger()
     extcall fd.fill_epochs()
+
+    if not raw_call(self, method_id("trigger_self()"), max_outsize=0, revert_on_failure=False):
+        log StepFailed()
 
 
 # --- DAO control -------------------------------------------------------------
@@ -667,6 +701,33 @@ def set_ema_time(ema_time: uint256):
     self._checkpoint_tvl()
     self.ema_time = ema_time
     log SetEmaTime(ema_time=ema_time)
+
+
+@external
+def set_staked_ema(staked_ema: uint256):
+    """
+    @notice Set the scrvUSD-deposit EMA to a given value, starting it afresh from there.
+    @dev DAO only. For the vote that wires the controller in, and to repair an average
+         that was pushed away from the real deposits.
+    @param staked_ema The crvUSD deposited in scrvUSD to start the average from.
+    """
+    ownable._check_owner()
+    self.staked_ema = staked_ema
+    self.staked_last = staked_ema
+    self.staked_ema_ts = block.timestamp
+    log SetStakedEma(staked_ema=staked_ema)
+
+
+@external
+def set_max_pay_time(max_pay_time: uint256):
+    """
+    @notice Set the longest time (seconds) one payment may cover.
+    @dev DAO only. 0 stops all payments.
+    @param max_pay_time New limit in seconds.
+    """
+    ownable._check_owner()
+    self.max_pay_time = max_pay_time
+    log SetMaxPayTime(max_pay_time=max_pay_time)
 
 
 @external
