@@ -117,6 +117,9 @@ event SetScrvusd:
 event SetManager:
     manager: indexed(address)
 
+event SetStepGas:
+    step_gas: uint256
+
 event SetSources:
     net_pressure: indexed(address)
     market_rate_getter: indexed(address)
@@ -169,6 +172,10 @@ MAX_TOKENS: constant(uint256) = 100   # must match FeeDistributor.MAX_TOKENS
 MAX_PARAM: constant(uint256) = 10**24
 MAX_PARAM_SIGNED: constant(int256) = 10**24
 MAX_FILTER_TIME: constant(uint256) = 10**9   # ~31.7 yr ceiling on the derivative filter Tf (s)
+# The step's gas budget inside fill_epochs() is capped far below a block, so no setting can
+# ask for more gas than a transaction can bring (which would block the fee route).
+MAX_STEP_GAS: constant(uint256) = 10_000_000
+STEP_GAS_RESERVE: constant(uint256) = 60_000   # left to fill_epochs() after the step, for its bookkeeping
 
 CRVUSD: public(immutable(IERC20))
 FACTORY: public(immutable(Factory))   # owns the crvUSD aggregator config (Factory.agg)
@@ -181,9 +188,9 @@ pressure_lts: public(DynArray[address, MAX_POOLS])
 vault: public(Vault)                  # scrvUSD: its deposits are the sink
 rewards_handler: public(address)      # scrvUSD RewardsHandler: where the stream is paid
 
-# Optional operator role: may set_gains(), set_execution_params(), set_max_pay_time() and
-# set_staked_ema(). The DAO (owner) can do all of that too; setting manager to
-# empty(address) makes those actions DAO-only.
+# Optional operator role: may set_gains(), set_execution_params(), set_max_pay_time(),
+# set_staked_ema() and set_step_gas(). The DAO (owner) can do all of that too; setting
+# manager to empty(address) makes those actions DAO-only.
 manager: public(address)
 
 split_fraction: public(uint256)       # 1e18, portion kept for the reserve
@@ -211,6 +218,7 @@ active: public(bool)               # controller runs only while connected (see _
 rate: public(uint256)              # crvUSD per second, set by the last step
 max_pay_time: public(uint256)      # longest time (s) one payment may cover, DAO-settable
 failed_steps: public(uint256)      # steps that failed inside fill_epochs() (see StepFailed)
+step_gas: public(uint256)          # gas given to the step inside fill_epochs()
 
 # Slow EMA of the crvUSD deposited in scrvUSD (vault.totalAssets()).
 # Curve-cryptopool structure: each checkpoint folds the PREVIOUSLY recorded deposits into
@@ -280,7 +288,8 @@ def __init__(crvusd: IERC20, factory: Factory, net_pressure: NetPressureOracle,
     # at triggers, so the average has to be slow. DAO-tunable via set_ema_time.
     self.ema_time = 7 * 86400
     self.max_pay_time = 86400                              # 1 day
-    self.sample_limit = PRECISION // 10                    # 10 %
+    self.sample_limit = PRECISION // 50                    # 2 %
+    self.step_gas = 3_000_000
     self.staked_last = staticcall vault.totalAssets()
     self.staked_ema = self.staked_last
 
@@ -653,7 +662,10 @@ def fill_epochs():
             Permissionless; the FeeSplitter calls it after forwarding the non-PID share.
     @dev The share is taken once per arriving fee: what was kept before and is still
          waiting to be converted (self.kept) is not split again. The controller's step
-         comes last and is best-effort, so it cannot block the FeeDistributor.
+         comes last and is best-effort, so it cannot block the FeeDistributor. It runs on
+         a fixed gas budget (step_gas) that must be there in full: with less, the whole
+         call reverts, so neither a caller nor a gas estimate (which looks for the least
+         gas that does not revert) can make the step fail by sending too little.
     """
     fd: FeeDistributor = self.fee_distributor
     token_set: DynArray[address, MAX_TOKENS] = self._token_set()
@@ -672,7 +684,9 @@ def fill_epochs():
 
     extcall fd.fill_epochs()
 
-    if not raw_call(self, method_id("trigger_self()"), max_outsize=0, revert_on_failure=False):
+    step_gas: uint256 = self.step_gas
+    assert msg.gas >= step_gas * 64 // 63 + STEP_GAS_RESERVE, "More gas"
+    if not raw_call(self, method_id("trigger_self()"), max_outsize=0, gas=step_gas, revert_on_failure=False):
         self.failed_steps += 1
         log StepFailed()
 
@@ -691,9 +705,9 @@ def _check_owner_or_manager():
 def set_manager(manager: address):
     """
     @notice Set (or clear) the manager role. DAO (owner) only.
-    @dev The manager may set_gains(), set_execution_params(), set_max_pay_time() and
-         set_staked_ema(). Set to empty(address) to disable the role, making those
-         actions DAO-only.
+    @dev The manager may set_gains(), set_execution_params(), set_max_pay_time(),
+         set_staked_ema() and set_step_gas(). Set to empty(address) to disable the role,
+         making those actions DAO-only.
     @param manager The new manager, or empty(address) to disable the role.
     """
     ownable._check_owner()
@@ -781,6 +795,20 @@ def set_max_pay_time(max_pay_time: uint256):
     self._check_owner_or_manager()
     self.max_pay_time = max_pay_time
     log SetMaxPayTime(max_pay_time=max_pay_time)
+
+
+@external
+def set_step_gas(step_gas: uint256):
+    """
+    @notice Set the gas the controller's step gets inside fill_epochs().
+    @dev DAO (owner) or manager. Must be <= MAX_STEP_GAS. Too little and the step fails
+         there every time (it still runs through trigger()); the fee route is not affected.
+    @param step_gas New gas budget.
+    """
+    self._check_owner_or_manager()
+    assert step_gas <= MAX_STEP_GAS, "step_gas"
+    self.step_gas = step_gas
+    log SetStepGas(step_gas=step_gas)
 
 
 @external
